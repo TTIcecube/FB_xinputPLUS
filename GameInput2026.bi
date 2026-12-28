@@ -8,9 +8,10 @@ Const MAX_JOYSTICKS = 16
 Const MAX_XINPUT = 4
 
 ' =========================================================
-' WINDOWS-ONLY XINPUT DEFINITIONS
+' WINDOWS-ONLY XINPUT & DIRECT WINMM DEFINITIONS
 ' =========================================================
 #IfDef __FB_WIN32__
+    ' --- XInput Structures ---
     Type XINPUT_GAMEPAD Field = 1
         wButtons As UShort
         bLeftTrigger As UByte
@@ -42,9 +43,61 @@ Const MAX_XINPUT = 4
     Const XINPUT_GAMEPAD_Y              = &H8000
 
     Type FnXInputGetState As Function StdCall (ByVal dwUserIndex As ULong, ByRef pState As XINPUT_STATE) As ULong
-    
-     'Force Windows WinMM to rescan newly plugged-in USB HID joysticks
+
+    ' --- Direct WinMM Structures (Bypasses FreeBASIC's cached GetJoystick) ---
+    Const JOY_RETURNALL = &H000000FFUL
+    Const JOYCAPS_HASZ  = &H0001UL
+    Const JOYCAPS_HASR  = &H0002UL
+    Const JOYCAPS_HASU  = &H0004UL
+    Const JOYCAPS_HASV  = &H0008UL
+    Const JOYCAPS_HASPOV = &H0010UL
+
+    Type JOYINFOEX Field = 1
+        dwSize As ULong
+        dwFlags As ULong
+        dwXpos As ULong
+        dwYpos As ULong
+        dwZpos As ULong
+        dwRpos As ULong
+        dwUpos As ULong
+        dwVpos As ULong
+        dwButtons As ULong
+        dwButtonNumber As ULong
+        dwPOV As ULong
+        dwReserved1 As ULong
+        dwReserved2 As ULong
+    End Type
+
+    Type JOYCAPSA Field = 1
+        wMid As UShort
+        wPid As UShort
+        szPname As ZString * 32
+        wXmin As ULong
+        wXmax As ULong
+        wYmin As ULong
+        wYmax As ULong
+        wZmin As ULong
+        wZmax As ULong
+        wNumButtons As ULong
+        wPeriodMin As ULong
+        wPeriodMax As ULong
+        wRmin As ULong
+        wRmax As ULong
+        wUmin As ULong
+        wUmax As ULong
+        wVmin As ULong
+        wVmax As ULong
+        wCaps As ULong
+        wMaxAxes As ULong
+        wNumAxes As ULong
+        wMaxButtons As ULong
+        szRegKey As ZString * 32
+        szOEMVxD As ZString * 260
+    End Type
+
     Declare Function joyConfigChanged Lib "winmm.dll" Alias "joyConfigChanged" (ByVal dwFlags As ULong) As ULong
+    Declare Function joyGetPosEx Lib "winmm.dll" Alias "joyGetPosEx" (ByVal uJoyID As ULong, ByRef pji As JOYINFOEX) As ULong
+    Declare Function joyGetDevCapsA Lib "winmm.dll" Alias "joyGetDevCapsA" (ByVal uJoyID As ULong, ByRef pjc As JOYCAPSA, ByVal cbjc As ULong) As ULong
 #EndIf
 
 ' =========================================================
@@ -74,6 +127,7 @@ Type GameInputHandler
         
         MouseWheel As Integer
         MouseButtons As Integer
+        HotSwapTimer As Integer
         
         #IfDef __FB_WIN32__
             XInputLib As Any Ptr
@@ -81,7 +135,9 @@ Type GameInputHandler
             XConnected(MAX_XINPUT - 1) As Boolean
             XButtons(MAX_XINPUT - 1) As UShort
             XAxis(MAX_XINPUT - 1, 5) As Single
+            JoyCapsCache(MAX_JOYSTICKS - 1) As JOYCAPSA
             Declare Function MapXInputButtonBit(ByVal btnNum As Integer) As UShort
+            Declare Function NormalizeWinMMAxis(ByVal rawPos As ULong, ByVal minVal As ULong, ByVal maxVal As ULong) As Single
         #EndIf
         
         JoyConnected(MAX_JOYSTICKS - 1) As Boolean
@@ -104,6 +160,7 @@ Type GameInputHandler
         LastTrigger As String
         WindowActive As Boolean
         QuitRequested As Boolean
+        AutoHotSwap As Boolean ' Automatically checks for newly plugged-in controllers every ~1 second
         
         Declare Constructor()
         Declare Destructor()
@@ -146,6 +203,8 @@ End Function
 Constructor GameInputHandler()
     This.WindowActive = True
     This.QuitRequested = False
+    This.AutoHotSwap = True
+    This.HotSwapTimer = 0
     This.SetDeadzonePercent(22.0, 95.0)
     
     This.ActionNames(ACT_UP)    = "UP"
@@ -227,19 +286,24 @@ Function GameInputHandler.MapXInputButtonBit(ByVal btnNum As Integer) As UShort
     End Select
     Return 0
 End Function
+
+Function GameInputHandler.NormalizeWinMMAxis(ByVal rawPos As ULong, ByVal minVal As ULong, ByVal maxVal As ULong) As Single
+    If maxVal <= minVal Then Return 0.0
+    Dim As Single norm = ((CSng(rawPos) - CSng(minVal)) / (CSng(maxVal) - CSng(minVal))) * 2.0 - 1.0
+    If norm < -1.0 Then norm = -1.0
+    If norm > 1.0 Then norm = 1.0
+    Return norm
+End Function
 #EndIf
 
-' --- Controller Detection ---
+' --- Controller Detection (True Hot-Swap on Windows & Linux) ---
 Sub GameInputHandler.DetectControllers()
-    #IfDef __FB_WIN32__
-        ' Tell Windows WinMM to refresh its USB joystick device list!
-        joyConfigChanged(0)
-    #EndIf
-    Dim As Integer i, dummyBtns
-    Dim As Single a0, a1, a2, a3, a4, a5, a6, a7
+    Dim As Integer i
     
     This.ConnectedXInputCount = 0
     #IfDef __FB_WIN32__
+        joyConfigChanged(0)
+        
         Dim As XINPUT_STATE xState
         For i = 0 To MAX_XINPUT - 1
             If This.pXInputGetState <> 0 AndAlso This.pXInputGetState(i, xState) = 0 Then
@@ -250,25 +314,48 @@ Sub GameInputHandler.DetectControllers()
                 This.XButtons(i) = 0
             End If
         Next i
+        
+        This.ConnectedJoyCount = 0
+        Dim As JOYINFOEX jInfo
+        jInfo.dwSize = SizeOf(JOYINFOEX)
+        jInfo.dwFlags = JOY_RETURNALL
+        
+        For i = 0 To MAX_JOYSTICKS - 1
+            If joyGetPosEx(i, jInfo) = 0 Then
+                If This.JoyConnected(i) = False Then
+                    joyGetDevCapsA(i, This.JoyCapsCache(i), SizeOf(JOYCAPSA))
+                End If
+                This.JoyConnected(i) = True
+                This.ConnectedJoyCount += 1
+            Else
+                This.JoyConnected(i) = False
+                This.JoyButtons(i) = 0
+                This.PrevJoyButtons(i) = 0
+            End If
+        Next i
+    #Else
+        Dim As Integer dummyBtns
+        Dim As Single a0, a1, a2, a3, a4, a5, a6, a7
+        This.ConnectedJoyCount = 0
+        For i = 0 To MAX_JOYSTICKS - 1
+            dummyBtns = 0
+            If GetJoystick(i, dummyBtns, a0, a1, a2, a3, a4, a5, a6, a7) = 0 Then
+                This.JoyConnected(i) = True
+                This.ConnectedJoyCount += 1
+            Else
+                This.JoyConnected(i) = False
+                This.JoyButtons(i) = 0
+                This.PrevJoyButtons(i) = 0
+            End If
+        Next i
     #EndIf
-    
-    This.ConnectedJoyCount = 0
-    For i = 0 To MAX_JOYSTICKS - 1
-        dummyBtns = 0
-        If GetJoystick(i, dummyBtns, a0, a1, a2, a3, a4, a5, a6, a7) = 0 Then
-            This.JoyConnected(i) = True
-            This.ConnectedJoyCount += 1
-        Else
-            This.JoyConnected(i) = False
-            This.JoyButtons(i) = 0
-            This.PrevJoyButtons(i) = 0
-        End If
-    Next i
 End Sub
 
 Function GameInputHandler.IsXInputConnected(ByVal id As Integer) As Boolean
     #IfDef __FB_WIN32__
         If id >= 0 And id < MAX_XINPUT Then Return This.XConnected(id)
+    #Else
+        If id >= 0 And id < MAX_JOYSTICKS Then Return This.JoyConnected(id)
     #EndIf
     Return False
 End Function
@@ -406,7 +493,7 @@ Sub GameInputHandler.LoadControls(ByRef Filename As String)
     Close #ff
 End Sub
 
-' --- Hardware Polling (Windows + Linux) ---
+' --- Hardware Polling (Windows Direct WinMM + XInput / Linux Kernel Joystick) ---
 Sub GameInputHandler.Update()
     Dim As Event e
     While ScreenEvent(@e)
@@ -434,6 +521,15 @@ Sub GameInputHandler.Update()
         Exit Sub
     End If
 
+    ' Automatic background hot-swap check every 60 frames (~1 second)
+    If This.AutoHotSwap = True Then
+        This.HotSwapTimer += 1
+        If This.HotSwapTimer >= 60 Then
+            This.HotSwapTimer = 0
+            This.DetectControllers()
+        End If
+    End If
+
     Dim As Integer mx, my, mw, mb
     If GetMouse(mx, my, mw, mb) = 0 Then
         This.MouseX = mx
@@ -445,6 +541,7 @@ Sub GameInputHandler.Update()
     End If
 
     #IfDef __FB_WIN32__
+        ' 1. Poll Native XInput (0 to 3)
         If This.pXInputGetState <> 0 Then
             Dim As XINPUT_STATE xState
             For i = 0 To MAX_XINPUT - 1
@@ -471,39 +568,107 @@ Sub GameInputHandler.Update()
                 End If
             Next i
         End If
-    #EndIf
 
-    Dim As Integer rawBtns
-    For i = 0 To MAX_JOYSTICKS - 1
-        If This.JoyConnected(i) = True Then
-            rawBtns = 0
-            If GetJoystick(i, rawBtns, _
-                           This.JoyAxis(i, 0), This.JoyAxis(i, 1), This.JoyAxis(i, 2), This.JoyAxis(i, 3), _
-                           This.JoyAxis(i, 4), This.JoyAxis(i, 5), This.JoyAxis(i, 6), This.JoyAxis(i, 7)) = 0 Then
-                rawBtns = rawBtns And &H3FFF
-                This.JoyButtons(i) = rawBtns And This.PrevJoyButtons(i)
-                This.PrevJoyButtons(i) = rawBtns
+        ' 2. Poll Direct WinMM Joysticks (0 to 15) via joyGetPosEx (True Hot-Swap!)
+        Dim As JOYINFOEX jInfo
+        jInfo.dwSize = SizeOf(JOYINFOEX)
+        jInfo.dwFlags = JOY_RETURNALL
+        Dim As Integer rawBtns
 
-                For j = 0 To 7
-                    If This.JoyAxis(i, j) < -1.5 Or This.JoyAxis(i, j) > 1.5 Then
-                        This.JoyAxis(i, j) = 0.0
+        For i = 0 To MAX_JOYSTICKS - 1
+            If This.JoyConnected(i) = True Then
+                If joyGetPosEx(i, jInfo) = 0 Then
+                    rawBtns = CInt(jInfo.dwButtons And &H3FFF)
+                    This.JoyButtons(i) = rawBtns And This.PrevJoyButtons(i)
+                    This.PrevJoyButtons(i) = rawBtns
+
+                    ' Normalize X & Y (always present)
+                    This.JoyAxis(i, 0) = This.NormalizeWinMMAxis(jInfo.dwXpos, This.JoyCapsCache(i).wXmin, This.JoyCapsCache(i).wXmax)
+                    This.JoyAxis(i, 1) = This.NormalizeWinMMAxis(jInfo.dwYpos, This.JoyCapsCache(i).wYmin, This.JoyCapsCache(i).wYmax)
+
+                    ' Normalize Z, R, U, V only if supported by device capabilities
+                    If (This.JoyCapsCache(i).wCaps And JOYCAPS_HASZ) <> 0 Then
+                        This.JoyAxis(i, 2) = This.NormalizeWinMMAxis(jInfo.dwZpos, This.JoyCapsCache(i).wZmin, This.JoyCapsCache(i).wZmax)
+                    Else
+                        This.JoyAxis(i, 2) = 0.0
                     End If
-                Next j
 
-                This.ApplyStickDeadzone(This.JoyAxis(i, 0), This.JoyAxis(i, 1))
-                This.ApplyStickDeadzone(This.JoyAxis(i, 2), This.JoyAxis(i, 3))
-                For j = 4 To 7
-                    This.JoyAxis(i, j) = This.ApplyTriggerDeadzone(This.JoyAxis(i, j))
-                Next j
-            Else
-                This.JoyConnected(i) = False
-                This.JoyButtons(i) = 0
-                This.PrevJoyButtons(i) = 0
-                This.ConnectedJoyCount -= 1
-                For j = 0 To 7: This.JoyAxis(i, j) = 0.0: Next
+                    If (This.JoyCapsCache(i).wCaps And JOYCAPS_HASR) <> 0 Then
+                        This.JoyAxis(i, 3) = This.NormalizeWinMMAxis(jInfo.dwRpos, This.JoyCapsCache(i).wRmin, This.JoyCapsCache(i).wRmax)
+                    Else
+                        This.JoyAxis(i, 3) = 0.0
+                    End If
+
+                    If (This.JoyCapsCache(i).wCaps And JOYCAPS_HASU) <> 0 Then
+                        This.JoyAxis(i, 4) = This.NormalizeWinMMAxis(jInfo.dwUpos, This.JoyCapsCache(i).wUmin, This.JoyCapsCache(i).wUmax)
+                    Else
+                        This.JoyAxis(i, 4) = 0.0
+                    End If
+
+                    If (This.JoyCapsCache(i).wCaps And JOYCAPS_HASV) <> 0 Then
+                        This.JoyAxis(i, 5) = This.NormalizeWinMMAxis(jInfo.dwVpos, This.JoyCapsCache(i).wVmin, This.JoyCapsCache(i).wVmax)
+                    Else
+                        This.JoyAxis(i, 5) = 0.0
+                    End If
+
+                    ' Map POV Hat Switch (D-Pad) onto Axes 6 & 7 (-1.0 / 0.0 / +1.0)
+                    This.JoyAxis(i, 6) = 0.0
+                    This.JoyAxis(i, 7) = 0.0
+                    If (This.JoyCapsCache(i).wCaps And JOYCAPS_HASPOV) <> 0 AndAlso jInfo.dwPOV <> &HFFFFUL Then
+                        Dim As Single rad = (CSng(jInfo.dwPOV) / 100.0) * (3.14159265 / 180.0)
+                        This.JoyAxis(i, 6) = Sin(rad)
+                        This.JoyAxis(i, 7) = -Cos(rad)
+                        If Abs(This.JoyAxis(i, 6)) < 0.2 Then This.JoyAxis(i, 6) = 0.0
+                        If Abs(This.JoyAxis(i, 7)) < 0.2 Then This.JoyAxis(i, 7) = 0.0
+                    End If
+
+                    This.ApplyStickDeadzone(This.JoyAxis(i, 0), This.JoyAxis(i, 1))
+                    This.ApplyStickDeadzone(This.JoyAxis(i, 2), This.JoyAxis(i, 3))
+                    This.JoyAxis(i, 4) = This.ApplyTriggerDeadzone(This.JoyAxis(i, 4))
+                    This.JoyAxis(i, 5) = This.ApplyTriggerDeadzone(This.JoyAxis(i, 5))
+                Else
+                    This.JoyConnected(i) = False
+                    This.JoyButtons(i) = 0
+                    This.PrevJoyButtons(i) = 0
+                    This.ConnectedJoyCount -= 1
+                    For j = 0 To 7: This.JoyAxis(i, j) = 0.0: Next
+                End If
             End If
-        End If
-    Next i
+        Next i
+    #Else
+        ' Linux Kernel Joystick Polling (Natively Hot-Swappable)
+        Dim As Integer rawBtns
+        For i = 0 To MAX_JOYSTICKS - 1
+            If This.JoyConnected(i) = True Then
+                rawBtns = 0
+                If GetJoystick(i, rawBtns, _
+                               This.JoyAxis(i, 0), This.JoyAxis(i, 1), This.JoyAxis(i, 2), This.JoyAxis(i, 3), _
+                               This.JoyAxis(i, 4), This.JoyAxis(i, 5), This.JoyAxis(i, 6), This.JoyAxis(i, 7)) = 0 Then
+                    rawBtns = rawBtns And &H3FFF
+                    This.JoyButtons(i) = rawBtns And This.PrevJoyButtons(i)
+                    This.PrevJoyButtons(i) = rawBtns
+
+                    For j = 0 To 7
+                        If This.JoyAxis(i, j) < -1.5 Or This.JoyAxis(i, j) > 1.5 Then
+                            This.JoyAxis(i, j) = 0.0
+                        End If
+                    Next j
+
+                    This.ApplyStickDeadzone(This.JoyAxis(i, 0), This.JoyAxis(i, 1))
+                    This.ApplyStickDeadzone(This.JoyAxis(i, 2), This.JoyAxis(i, 3))
+                    For j = 4 To 7
+                        This.JoyAxis(i, j) = This.ApplyTriggerDeadzone(This.JoyAxis(i, j))
+                    Next j
+                Else
+                    This.JoyConnected(i) = False
+                    This.JoyButtons(i) = 0
+                    This.PrevJoyButtons(i) = 0
+                    This.ConnectedJoyCount -= 1
+                    For j = 0 To 7: This.JoyAxis(i, j) = 0.0: Next
+                End If
+            End If
+        Next i
+    #EndIf
 End Sub
 
 ' --- Analog Strength Query (0.0 to 1.0) ---
@@ -529,14 +694,24 @@ Function GameInputHandler.GetValue(ByVal Act As GameAction) As Single
                 If code >= 1 And code <= 16 Then
                     If (This.MouseButtons And (1 Shl (code - 1))) <> 0 Then curVal = 1.0
                 End If
-            #IfDef __FB_WIN32__
-                Case "X"
+            Case "X"
+                #IfDef __FB_WIN32__
                     If jid >= 0 And jid < MAX_XINPUT Then
                         If This.XConnected(jid) = True Then
                             If (This.XButtons(jid) And This.MapXInputButtonBit(code)) <> 0 Then curVal = 1.0
                         End If
                     End If
-                Case "XA"
+                #Else
+                    If jid >= 0 And jid < MAX_JOYSTICKS Then
+                        If This.JoyConnected(jid) = True Then
+                            If code >= 1 And code <= 16 Then
+                                If (This.JoyButtons(jid) And (1 Shl (code - 1))) <> 0 Then curVal = 1.0
+                            End If
+                        End If
+                    End If
+                #EndIf
+            Case "XA"
+                #IfDef __FB_WIN32__
                     If jid >= 0 And jid < MAX_XINPUT Then
                         If This.XConnected(jid) = True Then
                             If code >= 0 And code <= 5 And dirVal <> 0 Then
@@ -545,7 +720,16 @@ Function GameInputHandler.GetValue(ByVal Act As GameAction) As Single
                             End If
                         End If
                     End If
-            #EndIf
+                #Else
+                    If jid >= 0 And jid < MAX_JOYSTICKS Then
+                        If This.JoyConnected(jid) = True Then
+                            If code >= 0 And code <= 7 And dirVal <> 0 Then
+                                If dirVal < 0 And This.JoyAxis(jid, code) < 0.0 And This.JoyAxis(jid, code) >= -1.0 Then curVal = Abs(This.JoyAxis(jid, code))
+                                If dirVal > 0 And This.JoyAxis(jid, code) > 0.0 And This.JoyAxis(jid, code) <= 1.0 Then curVal = This.JoyAxis(jid, code)
+                            End If
+                        End If
+                    End If
+                #EndIf
             Case "B"
                 If jid >= 0 And jid < MAX_JOYSTICKS Then
                     If This.JoyConnected(jid) = True Then
@@ -585,11 +769,14 @@ Function GameInputHandler.IsTokenMapped(ByVal p As String, ByVal jid As Integer,
     Dim As Integer a, s
     For a = 0 To ACT_COUNT - 1
         For s = 0 To MAX_SLOTS - 1
-            If Trim(This.Bindings(a, s).Prefix) = p AndAlso _
-               This.Bindings(a, s).JoyID = jid AndAlso _
-               This.Bindings(a, s).Code = code AndAlso _
-               This.Bindings(a, s).DirVal = dirVal Then
-                Return True
+            If Trim(This.Bindings(a, s).Prefix) = p Then
+                If This.Bindings(a, s).JoyID = jid Then
+                    If This.Bindings(a, s).Code = code Then
+                        If This.Bindings(a, s).DirVal = dirVal Then
+                            Return True
+                        End If
+                    End If
+                End If
             End If
         Next s
     Next a
@@ -619,14 +806,24 @@ Function GameInputHandler.GetActiveTriggers() As String
                     If code >= 1 And code <= 16 Then
                         If (This.MouseButtons And (1 Shl (code - 1))) <> 0 Then v = 1.0
                     End If
-                #IfDef __FB_WIN32__
-                    Case "X"
+                Case "X"
+                    #IfDef __FB_WIN32__
                         If jid >= 0 And jid < MAX_XINPUT Then
                             If This.XConnected(jid) = True Then
                                 If (This.XButtons(jid) And This.MapXInputButtonBit(code)) <> 0 Then v = 1.0
                             End If
                         End If
-                    Case "XA"
+                    #Else
+                        If jid >= 0 And jid < MAX_JOYSTICKS Then
+                            If This.JoyConnected(jid) = True Then
+                                If code >= 1 And code <= 16 Then
+                                    If (This.JoyButtons(jid) And (1 Shl (code - 1))) <> 0 Then v = 1.0
+                                End If
+                            End If
+                        End If
+                    #EndIf
+                Case "XA"
+                    #IfDef __FB_WIN32__
                         If jid >= 0 And jid < MAX_XINPUT Then
                             If This.XConnected(jid) = True Then
                                 If code >= 0 And code <= 5 Then
@@ -636,7 +833,17 @@ Function GameInputHandler.GetActiveTriggers() As String
                                 End If
                             End If
                         End If
-                #EndIf
+                    #Else
+                        If jid >= 0 And jid < MAX_JOYSTICKS Then
+                            If This.JoyConnected(jid) = True Then
+                                If code >= 0 And code <= 7 Then
+                                    If (dirVal < 0 And This.JoyAxis(jid, code) < 0.0) Or (dirVal > 0 And This.JoyAxis(jid, code) > 0.0) Then
+                                        v = Abs(This.JoyAxis(jid, code))
+                                    End If
+                                End If
+                            End If
+                        End If
+                    #EndIf
                 Case "B"
                     If jid >= 0 And jid < MAX_JOYSTICKS Then
                         If This.JoyConnected(jid) = True Then
@@ -674,13 +881,21 @@ Function GameInputHandler.GetRawInputs(ByVal OnlyUnmapped As Boolean = False) As
 
     For b = 1 To 127
         If MultiKey(b) <> 0 Then
-            If Not OnlyUnmapped OrElse Not This.IsTokenMapped("K", 0, b, 0) Then rawList &= "K" & b & " "
+            If OnlyUnmapped = False Then
+                rawList &= "K" & b & " "
+            ElseIf This.IsTokenMapped("K", 0, b, 0) = False Then
+                rawList &= "K" & b & " "
+            End If
         End If
     Next b
 
     For b = 1 To 8
         If (This.MouseButtons And (1 Shl (b - 1))) <> 0 Then
-            If Not OnlyUnmapped OrElse Not This.IsTokenMapped("M", 0, b, 0) Then rawList &= "M" & b & " "
+            If OnlyUnmapped = False Then
+                rawList &= "M" & b & " "
+            ElseIf This.IsTokenMapped("M", 0, b, 0) = False Then
+                rawList &= "M" & b & " "
+            End If
         End If
     Next b
 
@@ -689,15 +904,27 @@ Function GameInputHandler.GetRawInputs(ByVal OnlyUnmapped As Boolean = False) As
             If This.XConnected(i) = True Then
                 For b = 1 To 14
                     If (This.XButtons(i) And This.MapXInputButtonBit(b)) <> 0 Then
-                        If Not OnlyUnmapped OrElse Not This.IsTokenMapped("X", i, b, 0) Then rawList &= "X" & i & ":" & b & " "
+                        If OnlyUnmapped = False Then
+                            rawList &= "X" & i & ":" & b & " "
+                        ElseIf This.IsTokenMapped("X", i, b, 0) = False Then
+                            rawList &= "X" & i & ":" & b & " "
+                        End If
                     End If
                 Next b
                 For ax = 0 To 5
                     valMag = This.XAxis(i, ax)
                     If valMag < 0.0 Then
-                        If Not OnlyUnmapped OrElse Not This.IsTokenMapped("XA", i, ax, -1) Then rawList &= "XA" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                        If OnlyUnmapped = False Then
+                            rawList &= "XA" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                        ElseIf This.IsTokenMapped("XA", i, ax, -1) = False Then
+                            rawList &= "XA" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                        End If
                     ElseIf valMag > 0.0 Then
-                        If Not OnlyUnmapped OrElse Not This.IsTokenMapped("XA", i, ax, 1) Then rawList &= "XA" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                        If OnlyUnmapped = False Then
+                            rawList &= "XA" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                        ElseIf This.IsTokenMapped("XA", i, ax, 1) = False Then
+                            rawList &= "XA" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                        End If
                     End If
                 Next ax
             End If
@@ -708,15 +935,27 @@ Function GameInputHandler.GetRawInputs(ByVal OnlyUnmapped As Boolean = False) As
         If This.JoyConnected(i) = True Then
             For b = 1 To 16
                 If (This.JoyButtons(i) And (1 Shl (b - 1))) <> 0 Then
-                    If Not OnlyUnmapped OrElse Not This.IsTokenMapped("B", i, b, 0) Then rawList &= "B" & i & ":" & b & " "
+                    If OnlyUnmapped = False Then
+                        rawList &= "B" & i & ":" & b & " "
+                    ElseIf This.IsTokenMapped("B", i, b, 0) = False Then
+                        rawList &= "B" & i & ":" & b & " "
+                    End If
                 End If
             Next b
             For ax = 0 To 7
                 valMag = This.JoyAxis(i, ax)
                 If valMag < 0.0 And valMag >= -1.0 Then
-                    If Not OnlyUnmapped OrElse Not This.IsTokenMapped("A", i, ax, -1) Then rawList &= "A" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                    If OnlyUnmapped = False Then
+                        rawList &= "A" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                    ElseIf This.IsTokenMapped("A", i, ax, -1) = False Then
+                        rawList &= "A" & i & "-" & (ax + 1) & "(" & Fmt2(Abs(valMag)) & ") "
+                    End If
                 ElseIf valMag > 0.0 And valMag <= 1.0 Then
-                    If Not OnlyUnmapped OrElse Not This.IsTokenMapped("A", i, ax, 1) Then rawList &= "A" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                    If OnlyUnmapped = False Then
+                        rawList &= "A" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                    ElseIf This.IsTokenMapped("A", i, ax, 1) = False Then
+                        rawList &= "A" & i & "+" & (ax + 1) & "(" & Fmt2(valMag) & ") "
+                    End If
                 End If
             Next ax
         End If
