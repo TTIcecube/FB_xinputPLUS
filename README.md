@@ -7,6 +7,7 @@ Also has event handlers like close window and pause game when windows is not act
 Also added a fix to update legacy getjoystic hotswap.
 Also works with max 16 legacy getjoystics and 4 Xinput joysticks.
 Xinput is beter then legacy getjoystic for make a steamgame also has no stickdrift for me.
+works with windows and linux (not tested under linux)
  
 GameInput2026.bas is a example code.
 
